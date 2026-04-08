@@ -1,0 +1,49 @@
+{
+  "name": "db-visualizer",
+  "displayName": "DB Visualizer - MySQL Schema Diagram",
+  "description": "Visualize and edit MySQL database schema with interactive DrawSQL-style diagrams",
+  "version": "0.4.2",
+  "publisher": "nils-dev",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Visualization"],
+  "activationEvents": ["onCommand:dbVisualizer.connect","onCommand:dbVisualizer.openDiagram","onCommand:dbVisualizer.newDiagram","onCommand:dbVisualizer.createDatabase","onCommand:dbVisualizer.schemaOverview"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "db-visualizer-sidebar",
+          "title": "DB Visualizer",
+          "icon": "$(database)"
+        }
+      ]
+    },
+    "views": {
+      "db-visualizer-sidebar": [
+        {
+          "id": "db-visualizer-view",
+          "name": "Database Actions"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "dbVisualizer.connect", "title": "DB Visualizer: Connect to MySQL" },
+      { "command": "dbVisualizer.openDiagram", "title": "DB Visualizer: Open Schema Diagram" },
+      { "command": "dbVisualizer.newDiagram", "title": "DB Visualizer: New Empty Diagram" },
+      { "command": "dbVisualizer.createDatabase", "title": "DB Visualizer: Create New Database" },
+      { "command": "dbVisualizer.schemaOverview", "title": "DB Visualizer: Schema Overview" }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.3.3"
+  },
+  "dependencies": {
+    "mysql2": "^3.9.0"
+  }
+}
