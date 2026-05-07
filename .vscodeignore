@@ -2,9 +2,7 @@
 src/**
 tsconfig.json
 node_modules/.cache/**
-**/*.map
-**/*.ts
-!out/**/*.js
+out/**/*.map
 .git/**
 .github/**
 .gitignore
