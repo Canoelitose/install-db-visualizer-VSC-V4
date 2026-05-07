@@ -36,11 +36,14 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p ./"
+    "compile": "tsc -p ./",
+    "package": "npx --yes @vscode/vsce package --out db-visualizer.vsix",
+    "install-extension": "code --install-extension db-visualizer.vsix --force"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^2.24.0",
     "typescript": "^5.3.3"
   },
   "dependencies": {
