@@ -31,16 +31,101 @@ export function isValidIdent(s: string): boolean {
   return /^[a-zA-Z0-9_$][a-zA-Z0-9_$]*$/.test(s) && s.length <= 64;
 }
 
+/** Whitelist of allowed simple SQL data types (no ENUM/SET — those use parseColumnType's dedicated branch). */
+const TYPE_NAMES = new Set([
+  'INT', 'INTEGER', 'BIGINT', 'SMALLINT', 'TINYINT', 'MEDIUMINT',
+  'FLOAT', 'DOUBLE', 'DECIMAL', 'NUMERIC', 'BIT', 'BOOLEAN', 'BOOL',
+  'DATE', 'DATETIME', 'TIMESTAMP', 'TIME', 'YEAR',
+  'CHAR', 'VARCHAR', 'BINARY', 'VARBINARY',
+  'TINYBLOB', 'BLOB', 'MEDIUMBLOB', 'LONGBLOB',
+  'TINYTEXT', 'TEXT', 'MEDIUMTEXT', 'LONGTEXT',
+  'JSON', 'GEOMETRY', 'POINT', 'LINESTRING', 'POLYGON',
+]);
+
+/** Parse the body of an ENUM(...) / SET(...) into validated string values. Returns null on malformed input. */
+function parseEnumValues(body: string): string[] | null {
+  const values: string[] = [];
+  let i = 0;
+  while (i < body.length) {
+    while (i < body.length && /\s/.test(body[i])) { i++; }
+    if (body[i] !== "'") { return null; }
+    i++;
+    let s = '';
+    while (i < body.length) {
+      if (body[i] === '\\' && i + 1 < body.length) { s += body[i + 1]; i += 2; continue; }
+      if (body[i] === "'") {
+        if (body[i + 1] === "'") { s += "'"; i += 2; continue; }
+        break;
+      }
+      s += body[i++];
+    }
+    if (body[i] !== "'") { return null; }
+    i++;
+    values.push(s);
+    while (i < body.length && /\s/.test(body[i])) { i++; }
+    if (i < body.length) {
+      if (body[i] !== ',') { return null; }
+      i++;
+    }
+  }
+  return values.length > 0 ? values : null;
+}
+
+/**
+ * Strictly parse a column type and return a re-canonicalised, safe version,
+ * or null if the input is unrecognised. The output string is built from
+ * validated tokens — never the raw input — so it is safe to concatenate
+ * into DDL statements.
+ */
+export function parseColumnType(raw: string): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 200) { return null; }
+
+  const enumMatch = trimmed.match(/^(ENUM|SET)\s*\(([\s\S]+)\)$/i);
+  if (enumMatch) {
+    const name = enumMatch[1].toUpperCase();
+    const values = parseEnumValues(enumMatch[2].trim());
+    if (!values) { return null; }
+    const escaped = values.map(v => "'" + v.replace(/\\/g, '\\\\').replace(/'/g, "''") + "'");
+    return name + '(' + escaped.join(',') + ')';
+  }
+
+  const m = trimmed.match(/^([A-Za-z]+)(?:\((\d+)(?:\s*,\s*(\d+))?\))?(\s+UNSIGNED)?(\s+ZEROFILL)?$/);
+  if (!m) { return null; }
+  const name = m[1].toUpperCase();
+  if (!TYPE_NAMES.has(name)) { return null; }
+  let out = name;
+  if (m[2]) { out += '(' + m[2] + (m[3] ? ',' + m[3] : '') + ')'; }
+  if (m[4]) { out += ' UNSIGNED'; }
+  if (m[5]) { out += ' ZEROFILL'; }
+  return out;
+}
+
+/** Strict whitelist of FK ON DELETE / ON UPDATE actions. */
+export const FK_ACTIONS = new Set(['RESTRICT', 'CASCADE', 'SET NULL', 'NO ACTION', 'SET DEFAULT']);
+
+/** Numeric literal pattern (no Infinity, no hex, no exponent — strict SQL number). */
+const NUMERIC_RE = /^-?(?:\d+\.?\d*|\.\d+)$/;
+/** SQL keywords accepted as raw DEFAULT tokens. */
+const DEFAULT_KEYWORDS = new Set(['CURRENT_TIMESTAMP', 'NULL', 'TRUE', 'FALSE']);
+
+/** Returns true if the given default value can be emitted as a raw SQL token (keyword or number). */
+export function isRawDefault(dv: string): boolean {
+  return DEFAULT_KEYWORDS.has(dv.toUpperCase()) || NUMERIC_RE.test(dv);
+}
+
+export type SSLMode = 'off' | 'verify' | 'insecure';
+
 export class MySQLConnector {
   private connection: mysql.Connection | null = null;
   private host: string; private port: number;
   private user: string; private password: string;
   private database: string = '';
-  private useSSL: boolean;
+  private sslMode: SSLMode;
 
-  constructor(host: string, port: number, user: string, password: string, useSSL: boolean = false) {
+  constructor(host: string, port: number, user: string, password: string, sslMode: SSLMode = 'off') {
     this.host = host; this.port = port; this.user = user; this.password = password;
-    this.useSSL = useSSL;
+    this.sslMode = sslMode;
   }
 
   setDatabase(db: string) { this.database = db; }
@@ -50,9 +135,12 @@ export class MySQLConnector {
       const opts: mysql.ConnectionOptions = {
         host: this.host, port: this.port, user: this.user,
         password: this.password, database: this.database || undefined,
+        connectTimeout: 10000,
       };
-      if (this.useSSL) {
-        opts.ssl = { rejectUnauthorized: false };
+      if (this.sslMode === 'verify') {
+        opts.ssl = { rejectUnauthorized: true, minVersion: 'TLSv1.2' };
+      } else if (this.sslMode === 'insecure') {
+        opts.ssl = { rejectUnauthorized: false, minVersion: 'TLSv1.2' };
       }
       this.connection = await mysql.createConnection(opts);
     }

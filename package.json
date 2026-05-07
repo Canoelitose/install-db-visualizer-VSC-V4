@@ -2,9 +2,20 @@
   "name": "db-visualizer",
   "displayName": "DB Visualizer - MySQL Schema Diagram",
   "description": "Visualize and edit MySQL database schema with interactive DrawSQL-style diagrams",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "publisher": "nils-dev",
-  "engines": { "vscode": "^1.85.0" },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/canoelitose/install-db-visualizer-vsc-v4.git"
+  },
+  "bugs": {
+    "url": "https://github.com/canoelitose/install-db-visualizer-vsc-v4/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0",
+    "node": ">=18"
+  },
   "categories": ["Visualization"],
   "activationEvents": ["onCommand:dbVisualizer.connect","onCommand:dbVisualizer.openDiagram","onCommand:dbVisualizer.newDiagram","onCommand:dbVisualizer.createDatabase","onCommand:dbVisualizer.schemaOverview"],
   "main": "./out/extension.js",

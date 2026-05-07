@@ -1,13 +1,24 @@
 import { DatabaseSchema } from './mysqlConnector';
 
-export function getWebviewContent(schema: DatabaseSchema): string {
-  const s = JSON.stringify(schema).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+/** Embed JSON safely inside an HTML <script>: escape characters that could close the tag or break the script. */
+function safeJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+export function getWebviewContent(schema: DatabaseSchema, opts: { nonce: string; cspSource: string }): string {
+  const s = safeJson(schema);
+  const { nonce, cspSource } = opts;
 
   return `<!DOCTYPE html>
 <html lang="de">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:;">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>DB Visualizer</title>
 <style>
@@ -201,7 +212,7 @@ body.dg .tc,body.dg .cr{transition:none!important}
   </div>
 </div>
 
-<` + `script>
+<` + `script nonce="${nonce}">
 var vsc=acquireVsCodeApi();
 var S=${s};
 var px=100,py=80,zm=1,idc=false,dsx=0,dsy=0,dt=null,tox=0,toy=0,P={},raf=0,snp=false,mmc=0,TC={},RC=[],TS={},_w,_svg,_mc,_ctx,_mmv;
