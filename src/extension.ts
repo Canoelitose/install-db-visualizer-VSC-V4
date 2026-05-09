@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { MySQLConnector, DatabaseSchema } from './mysqlConnector';
+import { MySQLConnector, DatabaseSchema, escId, isValidIdent, SSLMode } from './mysqlConnector';
 import { DiagramPanel } from './diagramPanel';
 
 interface SavedConnection {
@@ -8,13 +8,34 @@ interface SavedConnection {
   port: number;
   user: string;
   database?: string;
+  // Legacy boolean kept for migration of older saved connections.
   useSSL?: boolean;
+  sslMode?: SSLMode;
 }
 
-// Identifier validation: only allow safe MySQL identifier characters
-const IDENT_RE = /^[a-zA-Z0-9_$][a-zA-Z0-9_$]*$/;
-function isValidIdent(s: string): boolean {
-  return IDENT_RE.test(s) && s.length <= 64;
+const ALLOWED_CHARSETS = new Set(['utf8mb4', 'utf8', 'latin1']);
+const ALLOWED_COLLATIONS = new Set(['utf8mb4_unicode_ci', 'utf8_general_ci', 'latin1_swedish_ci']);
+
+function migrateSSL(c: SavedConnection): SSLMode {
+  if (c.sslMode) { return c.sslMode; }
+  return c.useSSL ? 'insecure' : 'off';
+}
+
+async function pickSSLMode(): Promise<SSLMode | undefined> {
+  const items: { label: string; description: string; value: SSLMode }[] = [
+    { label: 'Aus', description: 'Keine Verschluesselung', value: 'off' },
+    { label: 'Verifiziert', description: 'TLS mit Zertifikatspruefung (empfohlen)', value: 'verify' },
+    { label: 'Unsicher (ohne Zertifikatspruefung)', description: 'TLS aktiv, Server-Zertifikat wird NICHT geprueft – nur fuer Test/Selfsigned!', value: 'insecure' },
+  ];
+  const pick = await vscode.window.showQuickPick(items, { placeHolder: 'SSL/TLS-Modus' });
+  return pick?.value;
+}
+
+function parsePort(input: string | undefined): number | null {
+  if (!input) { return null; }
+  const n = Number.parseInt(input, 10);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) { return null; }
+  return n;
 }
 
 let connector: MySQLConnector | undefined;
@@ -91,7 +112,7 @@ export function activate(context: vscode.ExtensionContext) {
         pw = await vscode.window.showInputBox({ prompt: 'Passwort fuer ' + conn.name, password: true });
         if (pw === undefined) { return; }
       }
-      return await doConnect(context, saved, conn.host, conn.port, conn.user, pw, conn.useSSL);
+      return await doConnect(context, saved, conn.host, conn.port, conn.user, pw, migrateSSL(conn));
     }
     return await doConnect(context, saved);
   });
@@ -116,7 +137,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   const createDbCmd = vscode.commands.registerCommand('dbVisualizer.createDatabase', async () => {
     const saved = getSavedConnections(context);
-    let host = '', port = 3306, user = '', password = '', useSSL = false;
+    let host = '', port = 3306, user = '', password = '', sslMode: SSLMode = 'off';
 
     if (saved.length > 0) {
       const items: vscode.QuickPickItem[] = saved.map(c => ({
@@ -130,7 +151,7 @@ export function activate(context: vscode.ExtensionContext) {
       if (pick.label !== 'Neue Verbindung') {
         const conn = saved.find(c => c.name === pick.label);
         if (!conn) { return; }
-        host = conn.host; port = conn.port; user = conn.user; useSSL = !!conn.useSSL;
+        host = conn.host; port = conn.port; user = conn.user; sslMode = migrateSSL(conn);
         const storedPw = await context.secrets.get('dbvis.pw.' + conn.name);
         if (storedPw !== undefined) { password = storedPw; }
         else {
@@ -145,17 +166,22 @@ export function activate(context: vscode.ExtensionContext) {
       const ih = await vscode.window.showInputBox({ prompt: 'MySQL Host', value: 'localhost' });
       if (!ih) { return; }
       host = ih;
-      const ip = await vscode.window.showInputBox({ prompt: 'MySQL Port', value: '3306' });
-      if (!ip) { return; }
-      port = parseInt(ip);
+      const ip = await vscode.window.showInputBox({
+        prompt: 'MySQL Port', value: '3306',
+        validateInput: (v) => parsePort(v) === null ? 'Port muss zwischen 1 und 65535 liegen' : null,
+      });
+      const parsedPort = parsePort(ip);
+      if (parsedPort === null) { return; }
+      port = parsedPort;
       const iu = await vscode.window.showInputBox({ prompt: 'MySQL Benutzername', value: 'root' });
       if (!iu) { return; }
       user = iu;
       const ipw = await vscode.window.showInputBox({ prompt: 'MySQL Passwort', password: true });
       if (ipw === undefined) { return; }
       password = ipw;
-      const sslPick = await vscode.window.showQuickPick(['Nein','Ja'], { placeHolder: 'SSL/TLS verwenden?' });
-      useSSL = sslPick === 'Ja';
+      const mode = await pickSSLMode();
+      if (!mode) { return; }
+      sslMode = mode;
     }
 
     const dbName = await vscode.window.showInputBox({
@@ -168,6 +194,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
     });
     if (!dbName) { return; }
+    if (!isValidIdent(dbName)) { return; }
 
     const charsetItems: vscode.QuickPickItem[] = [
       { label: 'utf8mb4', description: 'Empfohlen - Unterstuetzt alle Unicode-Zeichen inkl. Emojis' },
@@ -179,12 +206,21 @@ export function activate(context: vscode.ExtensionContext) {
     const charset = charsetPick.label;
     const collation = charset === 'utf8mb4' ? 'utf8mb4_unicode_ci' : charset === 'utf8' ? 'utf8_general_ci' : 'latin1_swedish_ci';
 
+    if (!ALLOWED_CHARSETS.has(charset) || !ALLOWED_COLLATIONS.has(collation)) {
+      vscode.window.showErrorMessage('Ungueltiger Zeichensatz oder Collation');
+      return;
+    }
+
     try {
-      const tmpConnector = new MySQLConnector(host, port, user, password, useSSL);
+      const tmpConnector = new MySQLConnector(host, port, user, password, sslMode);
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: 'Erstelle Datenbank "' + dbName + '"...' },
         async () => {
-          await tmpConnector.executeParam('CREATE DATABASE ?? CHARACTER SET ? COLLATE ?', [dbName, charset, collation]);
+          // MySQL does not accept prepared placeholders for DDL. dbName is identifier-validated;
+          // charset/collation are constrained by the whitelist above.
+          await tmpConnector.execute(
+            'CREATE DATABASE ' + escId(dbName) + ' CHARACTER SET ' + charset + ' COLLATE ' + collation
+          );
         }
       );
       vscode.window.showInformationMessage('Datenbank "' + dbName + '" erstellt!');
@@ -201,7 +237,7 @@ export function activate(context: vscode.ExtensionContext) {
         const connName = user + '@' + host + ':' + port + '/' + dbName;
         const doSave = await vscode.window.showInformationMessage('Verbindung speichern?', 'Ja', 'Nein');
         if (doSave === 'Ja') {
-          await saveConnection(context, { name: connName, host, port, user, database: dbName, useSSL }, password);
+          await saveConnection(context, { name: connName, host, port, user, database: dbName, sslMode }, password);
           vscode.window.showInformationMessage('Verbindung "' + connName + '" gespeichert!');
         }
       } else {
@@ -307,30 +343,35 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(connectCmd, diagramCmd, newDiagramCmd, createDbCmd, schemaOverviewCmd);
 }
 
-async function doConnect(context: vscode.ExtensionContext, saved: SavedConnection[], h?: string, p?: number, u?: string, pw?: string, ssl?: boolean) {
+async function doConnect(context: vscode.ExtensionContext, saved: SavedConnection[], h?: string, p?: number, u?: string, pw?: string, ssl?: SSLMode) {
   let host = h || '';
   let port = p || 3306;
   let user = u || '';
   let password = pw || '';
-  let useSSL = ssl || false;
+  let sslMode: SSLMode = ssl || 'off';
   if (!host) {
     const ih = await vscode.window.showInputBox({ prompt: 'MySQL Host', value: 'localhost' });
     if (!ih) { return; }
     host = ih;
-    const ip = await vscode.window.showInputBox({ prompt: 'MySQL Port', value: '3306' });
-    if (!ip) { return; }
-    port = parseInt(ip);
+    const ip = await vscode.window.showInputBox({
+      prompt: 'MySQL Port', value: '3306',
+      validateInput: (v) => parsePort(v) === null ? 'Port muss zwischen 1 und 65535 liegen' : null,
+    });
+    const parsedPort = parsePort(ip);
+    if (parsedPort === null) { return; }
+    port = parsedPort;
     const iu = await vscode.window.showInputBox({ prompt: 'MySQL Benutzername', value: 'root' });
     if (!iu) { return; }
     user = iu;
     const ipw = await vscode.window.showInputBox({ prompt: 'MySQL Passwort', password: true });
     if (ipw === undefined) { return; }
     password = ipw;
-    const sslPick = await vscode.window.showQuickPick(['Nein','Ja'], { placeHolder: 'SSL/TLS verwenden?' });
-    useSSL = sslPick === 'Ja';
+    const mode = await pickSSLMode();
+    if (!mode) { return; }
+    sslMode = mode;
   }
   try {
-    connector = new MySQLConnector(host, port, user, password, useSSL);
+    connector = new MySQLConnector(host, port, user, password, sslMode);
     const databases = await vscode.window.withProgress(
       { location: vscode.ProgressLocation.Notification, title: 'Verbinde mit MySQL...' },
       () => connector!.listDatabases()
@@ -351,11 +392,11 @@ async function doConnect(context: vscode.ExtensionContext, saved: SavedConnectio
     if (!existing) {
       const doSave = await vscode.window.showInformationMessage('Verbindung speichern?', 'Ja', 'Nein');
       if (doSave === 'Ja') {
-        await saveConnection(context, { name: connName, host, port, user, database: dbName, useSSL }, password);
+        await saveConnection(context, { name: connName, host, port, user, database: dbName, sslMode }, password);
         vscode.window.showInformationMessage('Verbindung "' + connName + '" gespeichert!');
       }
     } else {
-      await saveConnection(context, { name: connName, host, port, user, database: dbName, useSSL }, password);
+      await saveConnection(context, { name: connName, host, port, user, database: dbName, sslMode }, password);
     }
   } catch (err: any) {
     vscode.window.showErrorMessage('Verbindung fehlgeschlagen: ' + err.message);

@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { DatabaseSchema, MySQLConnector, escId, isValidIdent } from './mysqlConnector';
+import * as crypto from 'crypto';
+import { DatabaseSchema, MySQLConnector, escId, isValidIdent, parseColumnType, FK_ACTIONS, isRawDefault } from './mysqlConnector';
 import { getWebviewContent } from './webviewContent';
 
 export class DiagramPanel {
@@ -17,7 +18,12 @@ export class DiagramPanel {
       return;
     }
     const panel = vscode.window.createWebviewPanel('dbVisualizer', 'DB: ' + schema.databaseName,
-      column || vscode.ViewColumn.One, { enableScripts: true, retainContextWhenHidden: true }
+      column || vscode.ViewColumn.One,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.joinPath(extensionUri, 'media')],
+      }
     );
     DiagramPanel.currentPanel = new DiagramPanel(panel, schema, connector);
   }
@@ -65,25 +71,21 @@ export class DiagramPanel {
 
           const esc = (s: string) => (s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 
-          const ALLOWED_TYPES = /^(INT|INTEGER|BIGINT|SMALLINT|TINYINT|MEDIUMINT|FLOAT|DOUBLE|DECIMAL|NUMERIC|BIT|BOOLEAN|BOOL|DATE|DATETIME|TIMESTAMP|TIME|YEAR|CHAR|VARCHAR|BINARY|VARBINARY|TINYBLOB|BLOB|MEDIUMBLOB|LONGBLOB|TINYTEXT|TEXT|MEDIUMTEXT|LONGTEXT|ENUM|SET|JSON|GEOMETRY|POINT|LINESTRING|POLYGON)(\([^)]*\))?(\s+UNSIGNED)?(\s+ZEROFILL)?$/i;
-          function validateType(t: string): boolean {
-            return ALLOWED_TYPES.test(t.trim());
-          }
-
-          const ALLOWED_ON_ACTIONS = ['RESTRICT','CASCADE','SET NULL','NO ACTION','SET DEFAULT'];
-          function validateOnAction(a: string): boolean {
-            return ALLOWED_ON_ACTIONS.includes(a.toUpperCase());
-          }
+          const safeType = (t: string): string => {
+            const parsed = parseColumnType(t);
+            if (!parsed) { throw new Error('Ungueltiger Datentyp: ' + t); }
+            return parsed;
+          };
 
           const colDef = (c: any): string => {
-            if (!validateType(c.type)) { throw new Error('Ungueltiger Datentyp: ' + c.type); }
-            let d = escId(c.name) + ' ' + c.type;
+            const type = safeType(c.type);
+            let d = escId(c.name) + ' ' + type;
             if (!c.nullable) { d += ' NOT NULL'; } else { d += ' NULL'; }
             if (c.isAutoIncrement) { d += ' AUTO_INCREMENT'; }
             if (c.defaultValue != null && String(c.defaultValue) !== '') {
               const dv = String(c.defaultValue);
-              if (['CURRENT_TIMESTAMP', 'NULL', 'TRUE', 'FALSE'].includes(dv.toUpperCase()) || !isNaN(Number(dv))) {
-                d += ' DEFAULT ' + dv;
+              if (isRawDefault(dv)) {
+                d += ' DEFAULT ' + dv.toUpperCase();
               } else {
                 d += " DEFAULT '" + esc(dv) + "'";
               }
@@ -98,11 +100,24 @@ export class DiagramPanel {
             (a.comment || '') === (b.comment || '') &&
             !!a.isPrimaryKey === !!b.isPrimaryKey && !!a.isUnique === !!b.isUnique;
 
+          // Validate identifiers in deletion lists from the webview before they are escaped & emitted.
+          const deletedCols: {table: string; column: string}[] = Array.isArray(desired._deletedColumns) ? desired._deletedColumns : [];
+          for (const dc of deletedCols) {
+            if (!dc || !isValidIdent(dc.table) || !isValidIdent(dc.column)) {
+              throw new Error('Ungueltiger Bezeichner in geloeschten Spalten');
+            }
+          }
+          const deletedTbls: string[] = Array.isArray(desired._deletedTables) ? desired._deletedTables : [];
+          for (const dt of deletedTbls) {
+            if (!isValidIdent(dt)) {
+              throw new Error('Ungueltiger Tabellenname in geloeschten Tabellen: ' + dt);
+            }
+          }
+
           // Phase 1: Disable FK checks
           stmts.push('SET FOREIGN_KEY_CHECKS = 0');
 
           // Phase 2: Drop deleted columns
-          const deletedCols: {table: string; column: string}[] = desired._deletedColumns || [];
           for (const dc of deletedCols) {
             if (curTbls[dc.table]) {
               const curCol = curTbls[dc.table].columns.find((c: any) => c.name === dc.column);
@@ -113,7 +128,6 @@ export class DiagramPanel {
           }
 
           // Phase 3: Drop deleted tables
-          const deletedTbls: string[] = desired._deletedTables || [];
           for (const dt of deletedTbls) {
             if (curTbls[dt]) {
               stmts.push('DROP TABLE ' + escId(dt));
@@ -193,7 +207,9 @@ export class DiagramPanel {
 
           // Phase 8: Add desired FKs
           for (const r of desired.relationships) {
-            if (!validateOnAction(r.onDelete) || !validateOnAction(r.onUpdate)) {
+            const onDel = String(r.onDelete || '').toUpperCase();
+            const onUpd = String(r.onUpdate || '').toUpperCase();
+            if (!FK_ACTIONS.has(onDel) || !FK_ACTIONS.has(onUpd)) {
               throw new Error('Ungueltige FK-Aktion: ' + r.onDelete + '/' + r.onUpdate);
             }
             const refTbl = desired.tables.find((x: any) => x.name === r.toTable);
@@ -202,27 +218,31 @@ export class DiagramPanel {
               const refCol = refTbl.columns.find((x: any) => x.name === r.toColumn);
               const fkCol = fkTbl.columns.find((x: any) => x.name === r.fromColumn);
               if (refCol && fkCol) {
-                if (!validateType(refCol.type)) { throw new Error('Ungueltiger Typ fuer FK: ' + refCol.type); }
-                stmts.push('ALTER TABLE ' + escId(r.fromTable) + ' MODIFY COLUMN ' + escId(r.fromColumn) + ' ' + refCol.type + (fkCol.nullable ? ' NULL' : ' NOT NULL'));
+                const refType = parseColumnType(refCol.type);
+                if (!refType) { throw new Error('Ungueltiger Typ fuer FK: ' + refCol.type); }
+                stmts.push('ALTER TABLE ' + escId(r.fromTable) + ' MODIFY COLUMN ' + escId(r.fromColumn) + ' ' + refType + (fkCol.nullable ? ' NULL' : ' NOT NULL'));
               }
             }
-            stmts.push('ALTER TABLE ' + escId(r.fromTable) + ' ADD CONSTRAINT ' + escId(r.constraintName) + ' FOREIGN KEY (' + escId(r.fromColumn) + ') REFERENCES ' + escId(r.toTable) + ' (' + escId(r.toColumn) + ') ON DELETE ' + r.onDelete + ' ON UPDATE ' + r.onUpdate);
+            stmts.push('ALTER TABLE ' + escId(r.fromTable) + ' ADD CONSTRAINT ' + escId(r.constraintName) + ' FOREIGN KEY (' + escId(r.fromColumn) + ') REFERENCES ' + escId(r.toTable) + ' (' + escId(r.toColumn) + ') ON DELETE ' + onDel + ' ON UPDATE ' + onUpd);
           }
-
-          // Phase 9: Re-enable FK checks
-          stmts.push('SET FOREIGN_KEY_CHECKS = 1');
 
           let ok = 0, fail = 0;
           const errors: string[] = [];
-          for (const sql of stmts) {
-            try { await this.connector.execute(sql); ok++; }
-            catch (e: any) { const errno = (e as any).errno || 0; if (errno === 1091 || errno === 1061) { ok++; } else { fail++; errors.push(sql + ' -> ' + e.message); } }
+          try {
+            for (const sql of stmts) {
+              try { await this.connector.execute(sql); ok++; }
+              catch (e: any) { const errno = (e as any).errno || 0; if (errno === 1091 || errno === 1061) { ok++; } else { fail++; errors.push(sql + ' -> ' + e.message); } }
+            }
+          } finally {
+            // Always re-enable FK checks, even if a statement above threw — the connection is reused
+            // for the same session, so a partial failure must not leave it with FK checks disabled.
+            try { await this.connector.execute('SET FOREIGN_KEY_CHECKS = 1'); } catch { /* ignore */ }
           }
           if (fail === 0) {
-            vscode.window.showInformationMessage(ok <= 2 ? 'Schema ist bereits synchron!' : 'Sync erfolgreich! ' + (ok - 2) + ' Aenderungen.');
+            vscode.window.showInformationMessage(ok <= 1 ? 'Schema ist bereits synchron!' : 'Sync erfolgreich! ' + (ok - 1) + ' Aenderungen.');
             this.panel.webview.postMessage({ command: 'syncResult', ok, fail, clearTracking: true });
           } else {
-            vscode.window.showWarningMessage('Sync: ' + (ok - 2) + ' OK, ' + fail + ' Fehler. ' + errors[0]);
+            vscode.window.showWarningMessage('Sync: ' + Math.max(0, ok - 1) + ' OK, ' + fail + ' Fehler. ' + errors[0]);
             this.panel.webview.postMessage({ command: 'syncResult', ok, fail });
           }
         } catch (err: any) {
@@ -234,7 +254,13 @@ export class DiagramPanel {
     this.panel.onDidDispose(() => this.dispose(), null, this.disposables);
   }
 
-  public update(schema: DatabaseSchema) { this.panel.webview.html = getWebviewContent(schema); }
+  public update(schema: DatabaseSchema) {
+    const nonce = crypto.randomBytes(16).toString('base64');
+    this.panel.webview.html = getWebviewContent(schema, {
+      nonce,
+      cspSource: this.panel.webview.cspSource,
+    });
+  }
 
   private dispose() {
     DiagramPanel.currentPanel = undefined;
